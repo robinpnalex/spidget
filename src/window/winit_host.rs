@@ -268,7 +268,7 @@ mod native_present {
                 None,
                 None,
                 Some(&size),
-                Some(mem_dc),
+                mem_dc,
                 Some(&pt_src),
                 COLORREF(0),
                 Some(&blend),

@@ -10,7 +10,7 @@ use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Storage::Streams::{Buffer, InputStreamOptions};
 
 use super::{MediaCmd, MediaHandle, MediaUpdate};
-use crate::state::{PlayerState, TrackInfo};
+use crate::state::PlayerState;
 
 pub fn spawn(wake_fn: Box<dyn Fn() + Send + Sync>) -> MediaHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCmd>();
