@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,49 +8,17 @@ use zbus::names::{BusName, InterfaceName, MemberName};
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
+use super::{normalize_art_url, MediaCmd, MediaHandle, MediaUpdate};
 use crate::state::{PlayerState, TrackInfo};
 
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
-#[derive(Debug)]
-pub enum MprisCmd {
-    PlayPause,
-    Next,
-    Previous,
-    SeekFraction(f64),
-    ToggleShuffle,
-    CycleLoop,
-    SetVolume(f64),
-    AdjustVolume(f64),
-    Refresh,
-}
+pub fn spawn(wake_fn: Box<dyn Fn() + Send + Sync>) -> MediaHandle {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCmd>();
+    let (update_tx, update_rx) = mpsc::channel::<MediaUpdate>();
 
-#[derive(Clone, Debug)]
-pub struct MprisUpdate {
-    pub state: PlayerState,
-    pub track_changed: bool,
-}
-
-pub struct MprisHandle {
-    pub cmd_tx: Sender<MprisCmd>,
-    pub update_rx: Receiver<MprisUpdate>,
-}
-
-pub fn normalize_art_url(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("https://open.spotify.com/image/") {
-        format!("https://i.scdn.co/image/{rest}")
-    } else {
-        url.to_string()
-    }
-}
-
-pub fn spawn_mpris(wake_fn: Box<dyn Fn() + Send + Sync>) -> MprisHandle {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<MprisCmd>();
-    let (update_tx, update_rx) = mpsc::channel::<MprisUpdate>();
-
-    // Signal listener thread: wakes the worker immediately on MPRIS / D-Bus events
     let sig_tx = cmd_tx.clone();
     thread::spawn(move || {
         let Ok(conn) = Connection::session() else {
@@ -85,8 +53,7 @@ pub fn spawn_mpris(wake_fn: Box<dyn Fn() + Send + Sync>) -> MprisHandle {
             let _ = dbus.add_match_rule(rule);
         }
 
-        let iter = MessageIterator::from(&conn);
-        for msg in iter.flatten() {
+        for msg in MessageIterator::from(&conn).flatten() {
             let hdr = msg.header();
             let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
             if member == "NameOwnerChanged" {
@@ -98,13 +65,12 @@ pub fn spawn_mpris(wake_fn: Box<dyn Fn() + Send + Sync>) -> MprisHandle {
                     continue;
                 }
             }
-            if sig_tx.send(MprisCmd::Refresh).is_err() {
+            if sig_tx.send(MediaCmd::Refresh).is_err() {
                 break;
             }
         }
     });
 
-    // Main MPRIS worker thread
     thread::spawn(move || {
         let Ok(conn) = Connection::session() else {
             return;
@@ -122,7 +88,6 @@ pub fn spawn_mpris(wake_fn: Box<dyn Fn() + Send + Sync>) -> MprisHandle {
         );
 
         loop {
-            // Only wake up periodically when actively playing (3s position sync)
             let timeout = if state.is_playing() {
                 Duration::from_millis(2500)
             } else {
@@ -131,18 +96,18 @@ pub fn spawn_mpris(wake_fn: Box<dyn Fn() + Send + Sync>) -> MprisHandle {
 
             match cmd_rx.recv_timeout(timeout) {
                 Ok(cmd) => {
-                    // Drain coalesced Refresh commands so rapid signals don't pile up
-                    let mut need_refresh = matches!(cmd, MprisCmd::Refresh);
+                    let mut need_refresh = matches!(cmd, MediaCmd::Refresh);
                     if !need_refresh {
                         handle_cmd(&conn, &mut state, cmd);
-                        let _ = update_tx.send(MprisUpdate {
+                        let _ = update_tx.send(MediaUpdate {
                             state: state.clone(),
                             track_changed: false,
+                            cover_bytes: None,
                         });
                         wake_fn();
                     }
                     while let Ok(next_cmd) = cmd_rx.try_recv() {
-                        if matches!(next_cmd, MprisCmd::Refresh) {
+                        if matches!(next_cmd, MediaCmd::Refresh) {
                             need_refresh = true;
                         } else {
                             handle_cmd(&conn, &mut state, next_cmd);
@@ -164,9 +129,10 @@ pub fn spawn_mpris(wake_fn: Box<dyn Fn() + Send + Sync>) -> MprisHandle {
                         if let Some(pos) = get_position(&conn, &state.bus_name) {
                             state.position_us = pos;
                             state.position_at = Instant::now();
-                            let _ = update_tx.send(MprisUpdate {
+                            let _ = update_tx.send(MediaUpdate {
                                 state: state.clone(),
                                 track_changed: false,
+                                cover_bytes: None,
                             });
                             wake_fn();
                         }
@@ -178,7 +144,7 @@ pub fn spawn_mpris(wake_fn: Box<dyn Fn() + Send + Sync>) -> MprisHandle {
         }
     });
 
-    MprisHandle { cmd_tx, update_rx }
+    MediaHandle { cmd_tx, update_rx }
 }
 
 fn pick_best_player(conn: &Connection) -> Option<String> {
@@ -202,7 +168,7 @@ fn refresh_state(
     conn: &Connection,
     state: &mut PlayerState,
     last_track_key: &mut String,
-    update_tx: &Sender<MprisUpdate>,
+    update_tx: &Sender<MediaUpdate>,
     wake_fn: &(dyn Fn() + Send + Sync),
 ) {
     let Some(bus_name) = pick_best_player(conn) else {
@@ -210,9 +176,10 @@ fn refresh_state(
         *state = PlayerState::default();
         last_track_key.clear();
         if was_conn {
-            let _ = update_tx.send(MprisUpdate {
+            let _ = update_tx.send(MediaUpdate {
                 state: state.clone(),
                 track_changed: true,
+                cover_bytes: None,
             });
             wake_fn();
         }
@@ -305,9 +272,10 @@ fn refresh_state(
         }
     }
 
-    let _ = update_tx.send(MprisUpdate {
+    let _ = update_tx.send(MediaUpdate {
         state: state.clone(),
         track_changed,
+        cover_bytes: None,
     });
     wake_fn();
 }
@@ -412,21 +380,15 @@ fn set_player_prop(conn: &Connection, bus_name: &str, prop: &str, val: Value<'_>
     );
 }
 
-fn handle_cmd(conn: &Connection, state: &mut PlayerState, cmd: MprisCmd) {
+fn handle_cmd(conn: &Connection, state: &mut PlayerState, cmd: MediaCmd) {
     if !state.connected || state.bus_name.is_empty() {
         return;
     }
     match cmd {
-        MprisCmd::PlayPause => {
-            call_player_noargs(conn, &state.bus_name, "PlayPause");
-        }
-        MprisCmd::Next => {
-            call_player_noargs(conn, &state.bus_name, "Next");
-        }
-        MprisCmd::Previous => {
-            call_player_noargs(conn, &state.bus_name, "Previous");
-        }
-        MprisCmd::SeekFraction(frac) => {
+        MediaCmd::PlayPause => call_player_noargs(conn, &state.bus_name, "PlayPause"),
+        MediaCmd::Next => call_player_noargs(conn, &state.bus_name, "Next"),
+        MediaCmd::Previous => call_player_noargs(conn, &state.bus_name, "Previous"),
+        MediaCmd::SeekFraction(frac) => {
             let dur = state.track.duration_us;
             if dur <= 0 {
                 return;
@@ -456,11 +418,11 @@ fn handle_cmd(conn: &Connection, state: &mut PlayerState, cmd: MprisCmd) {
             state.position_us = target_us;
             state.position_at = Instant::now();
         }
-        MprisCmd::ToggleShuffle => {
+        MediaCmd::ToggleShuffle => {
             state.shuffle = !state.shuffle;
             set_player_prop(conn, &state.bus_name, "Shuffle", Value::from(state.shuffle));
         }
-        MprisCmd::CycleLoop => {
+        MediaCmd::CycleLoop => {
             let next = match state.loop_status.as_str() {
                 "None" => "Playlist",
                 "Playlist" => "Track",
@@ -469,14 +431,14 @@ fn handle_cmd(conn: &Connection, state: &mut PlayerState, cmd: MprisCmd) {
             state.loop_status = next.to_string();
             set_player_prop(conn, &state.bus_name, "LoopStatus", Value::from(next));
         }
-        MprisCmd::SetVolume(vol) => {
+        MediaCmd::SetVolume(vol) => {
             state.volume = vol.clamp(0.0, 1.0);
             set_player_prop(conn, &state.bus_name, "Volume", Value::from(state.volume));
         }
-        MprisCmd::AdjustVolume(delta) => {
+        MediaCmd::AdjustVolume(delta) => {
             state.volume = (state.volume + delta).clamp(0.0, 1.0);
             set_player_prop(conn, &state.bus_name, "Volume", Value::from(state.volume));
         }
-        MprisCmd::Refresh => {}
+        MediaCmd::Refresh => {}
     }
 }

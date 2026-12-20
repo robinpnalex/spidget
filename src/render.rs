@@ -1363,6 +1363,7 @@ impl Renderer {
 }
 
 /// Convert premultiplied RGBA (tiny-skia) -> premultiplied BGRA (X11 32-bit TrueColor ZPixmap).
+#[cfg(not(target_os = "macos"))]
 pub fn rgba_to_bgra(src: &[u8], dst: &mut Vec<u8>) {
     dst.resize(src.len(), 0);
     for (s, d) in src

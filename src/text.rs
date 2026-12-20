@@ -31,26 +31,75 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn load() -> anyhow::Result<Self> {
-        let bold_paths = [
-            "/usr/share/fonts/opentype/fira/FiraSans-Bold.otf",
+        #[cfg(target_os = "linux")]
+        let (bold_paths, reg_paths, fb_bold_path, fb_reg_path): (
+            &[&str],
+            &[&str],
+            &str,
+            &str,
+        ) = (
+            &[
+                "/usr/share/fonts/opentype/fira/FiraSans-Bold.otf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+            ],
+            &[
+                "/usr/share/fonts/opentype/fira/FiraSans-Regular.otf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            ],
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
-        ];
-        let reg_paths = [
-            "/usr/share/fonts/opentype/fira/FiraSans-Regular.otf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-        ];
-        let bold = load_first(&bold_paths)?;
-        let regular = load_first(&reg_paths)?;
-        let fallback_bold = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
-            .ok()
-            .and_then(|b| FontVec::try_from_vec(b).ok());
-        let fallback_regular = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
-            .ok()
-            .and_then(|b| FontVec::try_from_vec(b).ok());
+        );
+
+        #[cfg(target_os = "macos")]
+        let (bold_paths, reg_paths, fb_bold_path, fb_reg_path): (
+            &[&str],
+            &[&str],
+            &str,
+            &str,
+        ) = (
+            &[
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                "/System/Library/Fonts/SFNS.ttf",
+                "/System/Library/Fonts/HelveticaNeue.ttc",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ],
+            &[
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/System/Library/Fonts/SFNS.ttf",
+                "/System/Library/Fonts/HelveticaNeue.ttc",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ],
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        );
+
+        #[cfg(target_os = "windows")]
+        let (bold_paths, reg_paths, fb_bold_path, fb_reg_path): (
+            &[&str],
+            &[&str],
+            &str,
+            &str,
+        ) = (
+            &[
+                r"C:\Windows\Fonts\segoeuib.ttf",
+                r"C:\Windows\Fonts\arialbd.ttf",
+            ],
+            &[
+                r"C:\Windows\Fonts\segoeui.ttf",
+                r"C:\Windows\Fonts\arial.ttf",
+            ],
+            r"C:\Windows\Fonts\seguisym.ttf",
+            r"C:\Windows\Fonts\seguisym.ttf",
+        );
+
+        let bold = load_first(bold_paths)?;
+        let regular = load_first(reg_paths)?;
+        let fallback_bold = load_font_file(fb_bold_path);
+        let fallback_regular = load_font_file(fb_reg_path);
         Ok(Self {
             bold,
             regular,
@@ -249,13 +298,18 @@ impl Fonts {
     }
 }
 
+fn load_font_file(path: &str) -> Option<FontVec> {
+    let bytes = std::fs::read(path).ok()?;
+    FontVec::try_from_vec(bytes.clone())
+        .ok()
+        .or_else(|| FontVec::try_from_vec_and_index(bytes, 0).ok())
+}
+
 fn load_first(paths: &[&str]) -> anyhow::Result<FontVec> {
     for p in paths {
-        if let Ok(bytes) = std::fs::read(p) {
-            if let Ok(font) = FontVec::try_from_vec(bytes) {
-                return Ok(font);
-            }
+        if let Some(font) = load_font_file(p) {
+            return Ok(font);
         }
     }
-    anyhow::bail!("Could not find a system sans-serif font in {:?}", paths)
+    anyhow::bail!("Could not find a system font in {:?}", paths)
 }
